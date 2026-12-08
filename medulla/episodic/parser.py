@@ -177,6 +177,10 @@ _AGY_BG_ID_RE = re.compile(r"background task with task id:\s*(\S+)")
 _AGY_TASK_DONE_RE = re.compile(r'Task id "([^"]+)" (?:finished with result:|was canceled)')
 _AGY_EXIT_RE = re.compile(r"Command exited with code (\d+)")
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_AGY_AGENT_MSG_RE = re.compile(
+    r"<SYSTEM_MESSAGE>\s*\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=(.*?)\s*</SYSTEM_MESSAGE>",
+    re.DOTALL,
+)
 _AGY_STRIP_RES = [
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL),
     re.compile(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", re.DOTALL),
@@ -678,6 +682,20 @@ def _extract_gemini_user_text(content: str) -> str:
     return _sanitize_text(text)
 
 
+def _extract_gemini_agent_message(content: str) -> str:
+    """Extract an inter-agent task/peer prompt from an Antigravity SYSTEM_MESSAGE envelope.
+
+    Skips system notices (`sender=system`) and background-task updates (`sender=<id>/task-N`).
+    """
+    m = _AGY_AGENT_MSG_RE.search(content)
+    if not m:
+        return ""
+    sender = m.group(1)
+    if sender == "system" or "/" in sender:
+        return ""
+    return _sanitize_text(m.group(2))
+
+
 def _agy_bg_outcomes(nodes: list[dict]) -> dict[str, tuple[bool, bool]]:
     """task_id -> (is_error, interrupted) parsed from SYSTEM_MESSAGE completion notifications."""
     out: dict[str, tuple[bool, bool]] = {}
@@ -756,7 +774,7 @@ def _extract_gemini_tool_events(path: Path, nodes: list[dict]) -> list[ToolEvent
     return events
 
 
-def _parse_gemini(path: Path, body: str) -> ParsedSession | None:
+def _parse_gemini(path: Path, body: str, *, allow_system_prompts: bool = False) -> ParsedSession | None:
     """Parse Antigravity CLI (`agy`) `transcript.jsonl` into a ParsedSession."""
     sid = gemini_session_id(path)
     meta = gemini_summary_meta(path, sid)
@@ -789,6 +807,14 @@ def _parse_gemini(path: Path, body: str) -> ParsedSession | None:
         kind = node.get("type")
         if kind == "USER_INPUT" and node.get("source") == "USER_EXPLICIT":
             text = _extract_gemini_user_text(str(node.get("content") or ""))
+            if text:
+                if first_message is None:
+                    first_message = text[:MAX_FIRST_MSG]
+                messages.append(text)
+                has_user_message = True
+
+        elif allow_system_prompts and kind == "SYSTEM_MESSAGE" and node.get("source") == "SYSTEM":
+            text = _extract_gemini_agent_message(str(node.get("content") or ""))
             if text:
                 if first_message is None:
                     first_message = text[:MAX_FIRST_MSG]
@@ -836,7 +862,7 @@ def _parse_gemini(path: Path, body: str) -> ParsedSession | None:
 
 
 def _parse_agent_gemini(path: Path, body: str) -> ParsedAgentSession | None:
-    session = _parse_gemini(path, body)
+    session = _parse_gemini(path, body, allow_system_prompts=True)
     if session is None:
         return None
     meta = gemini_summary_meta(path, session.session_id)

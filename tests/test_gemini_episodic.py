@@ -76,9 +76,19 @@ def _generic(idx: int, content: str = "", status: str = "DONE", error: str | Non
     return d
 
 
-def _sysmsg(idx: int, content: str, ts: str = "2026-11-19T20:02:00Z") -> dict:
-    return {"step_index": idx, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+def _sysmsg(idx: int, content: str, ts: str = "2026-11-19T20:02:00Z", source: str = "SYSTEM") -> dict:
+    return {"step_index": idx, "source": source, "type": "SYSTEM_MESSAGE",
             "status": "DONE", "created_at": ts, "content": content}
+
+
+def _agent_msg(idx: int, sender: str, content: str, ts: str = "2026-11-19T20:00:00Z") -> dict:
+    body = (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+        "<SYSTEM_MESSAGE>\n"
+        f"[Message] timestamp={ts} sender={sender} priority=MESSAGE_PRIORITY_HIGH content={content}\n"
+        "</SYSTEM_MESSAGE>"
+    )
+    return _sysmsg(idx, body, ts=ts)
 
 
 def test_parse_gemini_extracts_clean_user_requests_assistant_replies_and_db_metadata(tmp_path):
@@ -171,6 +181,51 @@ def test_parse_gemini_skips_stubs_and_parses_subagent_sessions(tmp_path):
     assert ag.first_message == "find references" and "found 3" in ag.all_user_text
 
 
+def test_parse_gemini_subagent_receives_prompt_via_system_message(tmp_path):
+    app = _make_agy_app(tmp_path, [
+        ("swarm-1", "", '["file:///Users/dev/proj"]', "parent-1", 1),
+        ("sys-only", "", '["file:///Users/dev/proj"]', "parent-1", 1),
+    ])
+    # Real agy subagents / swarm workers receive their brief via SYSTEM_MESSAGE (no USER_INPUT)
+    swarm_steps = [
+        _agent_msg(0, "system", "[swarm] new board message #2"),
+        _sysmsg(1, "This is a periodic system reminder.", source="SYSTEM_SDK"),
+        _sysmsg(2, "Plain non-envelope system note"),
+        _agent_msg(3, "parent-1", "You own researching tmol integration."),
+        _planner(4, content="Investigating tmol benchmarks.",
+                 tool_calls=[{"name": "read_file", "args": {"Path": json.dumps("/Users/dev/proj/a.py")}}]),
+        _agent_msg(5, "swarm-1/task-9", 'Task id "swarm-1/task-9" finished with result:\nCommand exited with code 0.'),
+        _agent_msg(6, "peer-agent-2", "Benchmarks look clean, please summarize."),
+        _planner(7, content="Summary ready."),
+    ]
+    swarm_path = _write_gemini(app, "swarm-1", swarm_steps)
+
+    # Top-level parse_session still requires USER_INPUT (so system-only files stay rejected)
+    assert ps.parse_session(swarm_path) is None
+
+    # parse_agent_session extracts inter-agent prompts and replies while filtering system/task notices
+    ag = ps.parse_agent_session(swarm_path)
+    assert ag is not None
+    assert ag.agent_id == "swarm-1" and ag.parent_session_id == "parent-1"
+    assert ag.agent_slug == "swarm-1" and ag.project_dir == "/Users/dev/proj"
+    assert ag.first_message == "You own researching tmol integration."
+    assert ag.turn_count == 2 and ag.tool_call_count == 1
+    assert "Benchmarks look clean, please summarize." in ag.all_user_text
+    assert "Investigating tmol benchmarks." in ag.all_user_text
+    assert "Summary ready." in ag.all_user_text
+    assert "new board message" not in ag.all_user_text
+    assert "periodic system reminder" not in ag.all_user_text
+    assert "finished with result" not in ag.all_user_text
+
+    # Subagent with only system/task notices and no inter-agent prompt still returns None
+    sys_only = _write_gemini(app, "sys-only", [
+        _agent_msg(0, "system", "[swarm] new board message #1"),
+        _agent_msg(1, "sys-only/task-1", "Task finished"),
+        _planner(2, content="Idle."),
+    ])
+    assert ps.parse_agent_session(sys_only) is None
+
+
 def test_extract_gemini_tool_events_handles_unquoting_errors_bg_tasks_and_canceled_batches(tmp_path):
     app = _make_agy_app(tmp_path, [("conv-2", "tools", '["file:///Users/dev"]', "", 0)])
     steps = [
@@ -235,6 +290,7 @@ def test_scanner_discovers_gemini_by_uuid_routes_subagents_and_respects_mtime_an
     app = _make_agy_app(tmp_path, [
         ("main-1", "introToNeon", '["file:///Users/dev"]', "", 0),
         ("sub-1", "helper", '["file:///Users/dev"]', "main-1", 1),
+        ("swarm-1", "", '["file:///Users/dev"]', "main-1", 1),
     ])
     _write_gemini(app, "main-1", [
         _user(0, "check neon benchmarks"),
@@ -243,11 +299,16 @@ def test_scanner_discovers_gemini_by_uuid_routes_subagents_and_respects_mtime_an
         _generic(2, "Command exited with code 0."),
     ])
     _write_gemini(app, "sub-1", [_user(0, "subagent work"), _planner(1, content="subagent answer")])
+    _write_gemini(app, "swarm-1", [
+        _agent_msg(0, "system", "[swarm] new board message #1"),
+        _agent_msg(1, "main-1", "swarm worker assignment"),
+        _planner(2, content="swarm worker result"),
+    ])
     monkeypatch.setattr(sc, "GEMINI_BRAIN_DIR", app / "brain")
 
-    # First scan indexes 1 session + 1 subagent (and skips transcript_full.jsonl)
+    # First scan indexes 1 session + 2 subagents (both USER_INPUT and SYSTEM_MESSAGE-driven)
     c1 = sc.scan(db, source="gemini")
-    assert c1["indexed"] == 1 and c1["agents_indexed"] == 1 and c1["errors"] == 0
+    assert c1["indexed"] == 1 and c1["agents_indexed"] == 2 and c1["errors"] == 0
     rows = list_sessions(db)
     assert len(rows) == 1 and rows[0]["session_id"] == "main-1" and rows[0]["slug"] == "introToNeon"
     assert rows[0]["source"] == "gemini"
@@ -255,9 +316,9 @@ def test_scanner_discovers_gemini_by_uuid_routes_subagents_and_respects_mtime_an
 
     # Second scan skips unchanged by mtime (using UUID, not path.stem == "transcript"!)
     c2 = sc.scan(db, source="gemini")
-    assert c2["indexed"] == 0 and c2["skipped"] == 1 and c2["agents_skipped"] == 1
+    assert c2["indexed"] == 0 and c2["skipped"] == 1 and c2["agents_skipped"] == 2
 
-    # Forget removes main-1 from index and skips both main-1 and its subagent on rescan
+    # Forget removes main-1 from index and skips both main-1 and its subagents on rescan
     t = fg.find(db, "introToNeon")
     assert fg.transcript(t) == []                                     # delete_transcript stays Claude-only
     fg.forget(db, t)
